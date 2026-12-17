@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "c2pdf"
+version = "1.0.0"
+description = "Genera un PDF per la stampa di codice sorgente C"
+requires-python = ">=3.9"
+dependencies = [
+	"reportlab>=4.0",
+	"pygments>=2.15",
+]
+
+[project.scripts]
+c2pdf = "c2pdf.cli:main"
+
+[tool.setuptools.package-data]
+c2pdf = ["fonts/*.ttf"]
+
+[tool.setuptools.packages.find]
+include = ["c2pdf*"]
+
