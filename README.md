@@ -31,7 +31,7 @@ c2pdf/
 Clona il repository ed entra nella cartella del progetto:
 
 ```bash
-git clone https://github.com/<TUO_USERNAME>/c2pdf.git
+git clone https://github.com/LukeEasterbed/c2pdf.git
 cd c2pdf
 ```
 
