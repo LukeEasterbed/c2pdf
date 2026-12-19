@@ -17,6 +17,13 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 
+try:
+    from clang import cindex
+
+    _HAS_CLANG = True
+except ImportError:
+    _HAS_CLANG = False
+
 # ========== Registrazione automatica del font Ubuntu Mono ===========
 CODE_FONT_REGULAR = "Courier"
 CODE_FONT_BOLD = "Courier-Bold"
@@ -52,6 +59,141 @@ def register_code_font() -> tuple[str, str]:
                 pass
 
     return CODE_FONT_REGULAR, CODE_FONT_BOLD
+
+
+# ========= Analisi semantica opzionale via libclang ==========
+def _extract_flags_from_compdb(compdb_dir: Path, target_file: Path) -> list[str]:
+    """Estrae i flag di compilazione per target_file da compile_commands.json."""
+    try:
+        compdb = cindex.CompilationDatabase.fromDirectory(str(compdb_dir))
+        lookup_path = target_file.resolve()
+        commands = compdb.getCompileCommands(str(lookup_path))
+        # Se è un .h non presente nel compdb, prova il .c omonimo
+        if not commands and target_file.suffix.lower() == ".h":
+            c_sibling = target_file.with_suffix(".c")
+            if c_sibling.is_file():
+                lookup_path = c_sibling.resolve()
+                commands = compdb.getCompileCommands(str(lookup_path))
+    except Exception:
+        return []
+
+    if not commands:
+        return []
+
+    cmd = commands[0]
+    cmd_dir = Path(cmd.directory) if cmd.directory else compdb_dir
+    raw_args = list(cmd.arguments)
+    flags: list[str] = []
+    skip_next = False
+    lookup_resolved = lookup_path.resolve()
+
+    for arg in raw_args[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in ("-o", "-MF", "-MT", "-MQ"):
+            skip_next = True
+            continue
+        if arg in ("-c", "-MD", "-MMD", "--"):
+            continue
+        # Rende assoluti i percorsi -I relativi
+        if arg.startswith("-I") and len(arg) > 2:
+            inc = Path(arg[2:])
+            if not inc.is_absolute():
+                arg = f"-I{(cmd_dir / inc).resolve()}"
+            flags.append(arg)
+            continue
+        # Ignora il percorso del file sorgente stesso (relativo o assoluto)
+        if not arg.startswith("-"):
+            cand = Path(arg)
+            if not cand.is_absolute():
+                cand = cmd_dir / cand
+            try:
+                if cand.resolve() == lookup_resolved:
+                    continue
+            except OSError:
+                pass
+        flags.append(arg)
+
+    return flags
+
+
+def _load_compile_flags(target_file: Path) -> list[str]:
+    """Cerca compile_commands.json o compile_flags.txt risalendo le cartelle."""
+    current = target_file.resolve().parent
+    for folder in (current, *current.parents):
+        if (folder / "compile_commands.json").is_file():
+            flags = _extract_flags_from_compdb(folder, target_file)
+            if flags:
+                return flags
+        cf = folder / "compile_flags.txt"
+        if cf.is_file():
+            return [
+                line.strip()
+                for line in cf.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            ]
+    return []
+
+
+def collect_semantic_map(path: Path) -> dict[tuple[int, int], object]:
+    """Restituisce {(riga_1based, col_1based): Token.*} usando libclang."""
+    if not _HAS_CLANG:
+        return {}
+
+    flags = _load_compile_flags(path)
+    if path.suffix.lower() == ".h" and "-x" not in flags:
+        flags = ["-x", "c", *flags]
+
+    try:
+        index = cindex.Index.create()
+        tu = index.parse(
+            str(path),
+            args=flags,
+            options=cindex.TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD,
+        )
+    except Exception:
+        return {}
+
+    semantic_map: dict[tuple[int, int], object] = {}
+    target_path = path.resolve()
+
+    for tok in tu.get_tokens(extent=tu.cursor.extent):
+        if tok.kind != cindex.TokenKind.IDENTIFIER:
+            continue
+        loc = tok.location
+        if loc.file is None:
+            continue
+        try:
+            if Path(loc.file.name).resolve() != target_path:
+                continue
+        except OSError:
+            continue
+
+        kind = tok.cursor.kind
+        pos = (loc.line, loc.column)
+
+        if kind in (
+            cindex.CursorKind.TYPE_REF,
+            cindex.CursorKind.TYPEDEF_DECL,
+            cindex.CursorKind.STRUCT_DECL,
+            cindex.CursorKind.ENUM_DECL,
+            cindex.CursorKind.UNION_DECL,
+        ):
+            semantic_map[pos] = Token.Keyword.Type
+        elif kind in (
+            cindex.CursorKind.FUNCTION_DECL,
+            cindex.CursorKind.CALL_EXPR,
+        ):
+            semantic_map[pos] = Token.Name.Function
+        elif kind in (
+            cindex.CursorKind.MACRO_DEFINITION,
+            cindex.CursorKind.MACRO_INSTANTIATION,
+            cindex.CursorKind.ENUM_CONSTANT_DECL,
+        ):
+            semantic_map[pos] = Token.Name.Constant
+
+    return semantic_map
 
 
 # ========= c2pdf ==========
@@ -345,7 +487,10 @@ def style_for_token(
 
 
 def tokenize_lines(
-    lines: list[str], monochrome: bool, theme: str = "github"
+    lines: list[str],
+    monochrome: bool,
+    theme: str = "github",
+    semantic_map: dict[tuple[int, int], object] | None = None,
 ) -> list[list[tuple[str, colors.Color, str]]]:
     if not lines:
         return []
@@ -353,14 +498,24 @@ def tokenize_lines(
     lexer = CLexer(stripnl=False, ensurenl=False)
     result: list[list[tuple[str, colors.Color, str]]] = [[]]
 
+    line_no = 1
+    col_no = 1
+    sem = semantic_map or {}
+
     for ttype, value in lex(full_code, lexer):
+        if ttype in Token.Name and (line_no, col_no) in sem:
+            ttype = sem[(line_no, col_no)]
+
         color, font_name = style_for_token(ttype, monochrome, theme)
         parts = value.split("\n")
         for i, part in enumerate(parts):
             if i > 0:
                 result.append([])
+                line_no += 1
+                col_no = 1
             if part:
                 result[-1].append((part, color, font_name))
+                col_no += len(part)
 
     if len(result) < len(lines):
         result.extend([] for _ in range(len(lines) - len(result)))
@@ -537,7 +692,8 @@ def render_file(
 
     lines = read_source_lines(sf.path, tab_size)
     total_lines = len(lines)
-    tokenized = tokenize_lines(lines, monochrome, theme)
+    semantic_map = collect_semantic_map(sf.path)
+    tokenized = tokenize_lines(lines, monochrome, theme, semantic_map=semantic_map)
 
     content_left = margin
     content_right = page_w - margin
@@ -712,7 +868,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--version",
         action="version",
-        version="%(prog)s 1.0.0",
+        version="%(prog)s 1.1.0",
     )
     return parser
 
